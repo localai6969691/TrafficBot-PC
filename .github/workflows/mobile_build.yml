@@ -32,10 +32,36 @@ on:
           - windows-latest
           - macos-latest
           - all
-      browsers:
-        description: "Nhân trình duyệt muốn đóng gói, phân cách dấu phẩy. Hỗ trợ: chromium, firefox, webkit (Playwright) + camoufox, patchright (pip, xem ghi chú log build) + cloakbrowser, shardbrowser (chưa public - chỉ ghi log nhắc). Để trống = chỉ chromium."
+      # Dùng checkbox (type: boolean) thay vì ô gõ chữ tự do: GitHub Actions
+      # hiện mỗi dòng này thành 1 ô tích chọn khi bấm "Run workflow" - không
+      # cần gõ gì, không thể gõ sai chính tả tên engine. cloakbrowser/shardbrowser
+      # KHÔNG có ở đây vì 2 gói đó chưa public trên PyPI (không có gì để CI cài) -
+      # dùng nút "Tải Nhân Trình Duyệt Từ GitHub Release" trong Dashboard khi có.
+      browser_chromium:
+        description: "Chromium (Playwright) - khuyên dùng, nhẹ nhất"
         required: false
-        default: "chromium"
+        default: true
+        type: boolean
+      browser_firefox:
+        description: "Firefox (Playwright)"
+        required: false
+        default: false
+        type: boolean
+      browser_webkit:
+        description: "WebKit/Safari engine (Playwright)"
+        required: false
+        default: false
+        type: boolean
+      browser_camoufox:
+        description: "Camoufox (Firefox đã vá chống fingerprint, qua pip) - tăng dung lượng build"
+        required: false
+        default: false
+        type: boolean
+      browser_patchright:
+        description: "Patchright (cần Chrome Stable thật trên máy chạy app, xem log build)"
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   setup:
@@ -135,69 +161,53 @@ jobs:
             xvfb
           pip install pystray --break-system-packages || true
 
-      - name: Cài nhân trình duyệt theo lựa chọn người dùng (Playwright/Camoufox/Patchright)
+      - name: Cài nhân trình duyệt theo checkbox người dùng chọn (Playwright/Camoufox/Patchright)
         shell: bash
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/browsers
-          # Không hardcode - lấy từ input "browsers" lúc Run workflow.
-          BROWSERS_INPUT: ${{ github.event.inputs.browsers || 'chromium' }}
+          # Checkbox (type: boolean) -> không parse chuỗi, không thể gõ sai.
+          WANT_CHROMIUM: ${{ github.event.inputs.browser_chromium || 'true' }}
+          WANT_FIREFOX: ${{ github.event.inputs.browser_firefox }}
+          WANT_WEBKIT: ${{ github.event.inputs.browser_webkit }}
+          WANT_CAMOUFOX: ${{ github.event.inputs.browser_camoufox }}
+          WANT_PATCHRIGHT: ${{ github.event.inputs.browser_patchright }}
         run: |
           set -euo pipefail
-          # Tách theo dấu phẩy, bỏ khoảng trắng, loại rỗng, loại trùng, lowercase.
-          LIST=$(echo "$BROWSERS_INPUT" | tr ',' '\n' | tr '[:upper:]' '[:lower:]' \
-                 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' | sort -u)
-          if [ -z "$LIST" ]; then LIST="chromium"; fi
-          echo "Danh sách engine người dùng chọn: $(echo $LIST)"
-
           PW_ENGINES=""
-          for name in $LIST; do
-            case "$name" in
-              chromium|firefox|webkit)
-                PW_ENGINES="$PW_ENGINES $name"
-                ;;
-              camoufox)
-                echo "--- camoufox: pip install + tải binary Firefox đã vá ---"
-                pip install "camoufox[geoip]" --break-system-packages || pip install "camoufox[geoip]"
-                if [ "$RUNNER_OS" = "Linux" ]; then
-                  # XDG_CACHE_HOME trỏ vào browsers/ để binary camoufox nằm
-                  # CHUNG thư mục được bước "Assemble portable folder" đóng gói -
-                  # không cần sửa thêm bước copy nào khác (xem main.py cùng cơ chế).
-                  export XDG_CACHE_HOME="${{ github.workspace }}/browsers"
-                  python -m camoufox fetch
-                else
-                  echo "Lưu ý: trên $RUNNER_OS, camoufox chỉ hỗ trợ ép cache qua" \
-                       "XDG_CACHE_HOME trên Linux - gói .pip đã có sẵn trong bản build," \
-                       "nhưng binary Firefox vá sẵn sẽ tự tải vào cache hệ thống ở lần" \
-                       "chạy đầu trên máy đích (cần Internet), không đóng gói portable được."
-                fi
-                ;;
-              patchright)
-                echo "--- patchright: pip install (cần Chrome Stable thật trên máy đích) ---"
-                pip install patchright --break-system-packages || pip install patchright
-                echo "Lưu ý: patchright KHÔNG dùng Chromium đi kèm - cần Chrome Stable" \
-                     "thật đã cài sẵn trên máy chạy app. Trên Ubuntu VPS, cài một lần:" \
-                     "wget https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb" \
-                     "&& sudo apt install -y ./google-chrome-stable_current_amd64.deb"
-                ;;
-              cloakbrowser|shardbrowser)
-                echo "!!! '$name': gói này CHƯA được phát hành công khai trên PyPI tại" \
-                     "thời điểm build (xem native_engine_adapter.py) - không có gì để" \
-                     "CI cài. Code đã sẵn sàng dùng engine này; khi dự án phát hành bản" \
-                     "build công khai (vd. qua GitHub Release), dùng nút 'Tải/Cập nhật" \
-                     "Nhân Trình Duyệt Từ GitHub Release' trong Dashboard (mục Vault & Cloud)" \
-                     "để trỏ vào đúng repo/tag/asset của họ - không cần sửa code hay workflow."
-                ;;
-              *)
-                echo "!!! Bỏ qua tên không nhận diện: '$name' (hỗ trợ: chromium, firefox," \
-                     "webkit, camoufox, patchright, cloakbrowser, shardbrowser)"
-                ;;
-            esac
-          done
-
+          [ "$WANT_CHROMIUM" = "true" ] && PW_ENGINES="$PW_ENGINES chromium"
+          [ "$WANT_FIREFOX" = "true" ]  && PW_ENGINES="$PW_ENGINES firefox"
+          [ "$WANT_WEBKIT" = "true" ]   && PW_ENGINES="$PW_ENGINES webkit"
+          echo "Playwright engines đã tích chọn:${PW_ENGINES:- (không có)}"
           if [ -n "$(echo $PW_ENGINES)" ]; then
-            echo "Đang tải Playwright browsers:$PW_ENGINES"
             python -m playwright install $PW_ENGINES
           fi
+
+          if [ "$WANT_CAMOUFOX" = "true" ]; then
+            echo "--- camoufox: pip install + tải binary Firefox đã vá ---"
+            pip install "camoufox[geoip]" --break-system-packages || pip install "camoufox[geoip]"
+            if [ "$RUNNER_OS" = "Linux" ]; then
+              export XDG_CACHE_HOME="${{ github.workspace }}/browsers"
+              python -m camoufox fetch
+            else
+              echo "Lưu ý: trên $RUNNER_OS, camoufox chỉ hỗ trợ ép cache qua" \
+                   "XDG_CACHE_HOME trên Linux - gói pip đã có sẵn trong bản build," \
+                   "nhưng binary Firefox vá sẵn sẽ tự tải vào cache hệ thống ở lần" \
+                   "chạy đầu trên máy đích (cần Internet), không đóng gói portable được."
+            fi
+          fi
+
+          if [ "$WANT_PATCHRIGHT" = "true" ]; then
+            echo "--- patchright: pip install (cần Chrome Stable thật trên máy đích) ---"
+            pip install patchright --break-system-packages || pip install patchright
+            echo "Lưu ý: patchright KHÔNG dùng Chromium đi kèm - cần Chrome Stable" \
+                 "thật đã cài sẵn trên máy chạy app. Trên Ubuntu VPS, cài một lần:" \
+                 "wget https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb" \
+                 "&& sudo apt install -y ./google-chrome-stable_current_amd64.deb"
+          fi
+
+          echo "Lưu ý: cloakbrowser/shardbrowser chưa public trên PyPI nên không có" \
+               "checkbox ở đây - dùng nút 'Tải Nhân Trình Duyệt Từ GitHub Release'" \
+               "trong Dashboard (mục Vault & Cloud) khi 2 dự án đó phát hành bản build."
 
       - name: Bundle Drawflow + Alpine.js from npm
         shell: bash
