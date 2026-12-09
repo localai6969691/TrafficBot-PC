@@ -33,7 +33,7 @@ on:
           - macos-latest
           - all
       browsers:
-        description: "Trình duyệt Playwright muốn đóng gói sẵn, phân cách bằng dấu phẩy (chromium, firefox, webkit). Để trống = chỉ chromium."
+        description: "Nhân trình duyệt muốn đóng gói, phân cách dấu phẩy. Hỗ trợ: chromium, firefox, webkit (Playwright) + camoufox, patchright (pip, xem ghi chú log build) + cloakbrowser, shardbrowser (chưa public - chỉ ghi log nhắc). Để trống = chỉ chromium."
         required: false
         default: "chromium"
 
@@ -135,7 +135,7 @@ jobs:
             xvfb
           pip install pystray --break-system-packages || true
 
-      - name: Tải Playwright browsers theo lựa chọn người dùng
+      - name: Cài nhân trình duyệt theo lựa chọn người dùng (Playwright/Camoufox/Patchright)
         shell: bash
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/browsers
@@ -143,11 +143,61 @@ jobs:
           BROWSERS_INPUT: ${{ github.event.inputs.browsers || 'chromium' }}
         run: |
           set -euo pipefail
-          # Tách theo dấu phẩy, bỏ khoảng trắng, loại rỗng, loại trùng.
-          LIST=$(echo "$BROWSERS_INPUT" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' | sort -u | tr '\n' ' ')
+          # Tách theo dấu phẩy, bỏ khoảng trắng, loại rỗng, loại trùng, lowercase.
+          LIST=$(echo "$BROWSERS_INPUT" | tr ',' '\n' | tr '[:upper:]' '[:lower:]' \
+                 | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' | sort -u)
           if [ -z "$LIST" ]; then LIST="chromium"; fi
-          echo "Sẽ cài: $LIST"
-          python -m playwright install $LIST
+          echo "Danh sách engine người dùng chọn: $(echo $LIST)"
+
+          PW_ENGINES=""
+          for name in $LIST; do
+            case "$name" in
+              chromium|firefox|webkit)
+                PW_ENGINES="$PW_ENGINES $name"
+                ;;
+              camoufox)
+                echo "--- camoufox: pip install + tải binary Firefox đã vá ---"
+                pip install "camoufox[geoip]" --break-system-packages || pip install "camoufox[geoip]"
+                if [ "$RUNNER_OS" = "Linux" ]; then
+                  # XDG_CACHE_HOME trỏ vào browsers/ để binary camoufox nằm
+                  # CHUNG thư mục được bước "Assemble portable folder" đóng gói -
+                  # không cần sửa thêm bước copy nào khác (xem main.py cùng cơ chế).
+                  export XDG_CACHE_HOME="${{ github.workspace }}/browsers"
+                  python -m camoufox fetch
+                else
+                  echo "Lưu ý: trên $RUNNER_OS, camoufox chỉ hỗ trợ ép cache qua" \
+                       "XDG_CACHE_HOME trên Linux - gói .pip đã có sẵn trong bản build," \
+                       "nhưng binary Firefox vá sẵn sẽ tự tải vào cache hệ thống ở lần" \
+                       "chạy đầu trên máy đích (cần Internet), không đóng gói portable được."
+                fi
+                ;;
+              patchright)
+                echo "--- patchright: pip install (cần Chrome Stable thật trên máy đích) ---"
+                pip install patchright --break-system-packages || pip install patchright
+                echo "Lưu ý: patchright KHÔNG dùng Chromium đi kèm - cần Chrome Stable" \
+                     "thật đã cài sẵn trên máy chạy app. Trên Ubuntu VPS, cài một lần:" \
+                     "wget https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb" \
+                     "&& sudo apt install -y ./google-chrome-stable_current_amd64.deb"
+                ;;
+              cloakbrowser|shardbrowser)
+                echo "!!! '$name': gói này CHƯA được phát hành công khai trên PyPI tại" \
+                     "thời điểm build (xem native_engine_adapter.py) - không có gì để" \
+                     "CI cài. Code đã sẵn sàng dùng engine này; khi dự án phát hành bản" \
+                     "build công khai (vd. qua GitHub Release), dùng nút 'Tải/Cập nhật" \
+                     "Nhân Trình Duyệt Từ GitHub Release' trong Dashboard (mục Vault & Cloud)" \
+                     "để trỏ vào đúng repo/tag/asset của họ - không cần sửa code hay workflow."
+                ;;
+              *)
+                echo "!!! Bỏ qua tên không nhận diện: '$name' (hỗ trợ: chromium, firefox," \
+                     "webkit, camoufox, patchright, cloakbrowser, shardbrowser)"
+                ;;
+            esac
+          done
+
+          if [ -n "$(echo $PW_ENGINES)" ]; then
+            echo "Đang tải Playwright browsers:$PW_ENGINES"
+            python -m playwright install $PW_ENGINES
+          fi
 
       - name: Bundle Drawflow + Alpine.js from npm
         shell: bash
@@ -251,8 +301,19 @@ jobs:
           cp -R config plugins static_assets "$OUT/"
           cp -R ui "$OUT/"
           mkdir -p "$OUT/profiles_data" "$OUT/data/reports" "$OUT/data/logs"
-          mkdir -p "$OUT/runtime/tunnels" "$OUT/runtime/browsers"
-          cp -R browsers "$OUT/runtime/browsers/"
+          mkdir -p "$OUT/runtime/tunnels"
+          # FIX (phát hiện khi thêm camoufox/patchright): `cp -R browsers
+          # "$OUT/runtime/browsers/"` (bản cũ) tạo ra "$OUT/runtime/browsers/browsers/..."
+          # lồng nhau - vì "$OUT/runtime/browsers/" đã tồn tại sẵn (do mkdir -p ở trên),
+          # cp -R copy thư mục nguồn "browsers" VÀO BÊN TRONG nó thay vì đổ phẳng nội
+          # dung ra. Trong khi đó `paths.browsers` (config_loader.py) = base/"browsers"
+          # (base = thư mục chứa StudioApp, TỨC LÀ "$OUT", không phải "$OUT/runtime"),
+          # nên PLAYWRIGHT_BROWSERS_PATH lúc chạy app trỏ đúng "$OUT/browsers" - khác
+          # hẳn vị trí thật "$OUT/runtime/browsers/browsers" mà bước copy cũ tạo ra.
+          # Hậu quả: Chromium/Camoufox đã đóng gói sẵn KHÔNG BAO GIỜ được app tìm thấy
+          # (im lặng tải lại hoặc lỗi ở máy đích, dù CI build "thành công"). Fix: copy
+          # thẳng vào "$OUT/" để tạo đúng "$OUT/browsers/..." khớp paths.browsers.
+          cp -R browsers "$OUT/"
           node --version > "$OUT/runtime/node_version.txt" 2>/dev/null || echo "none" > "$OUT/runtime/node_version.txt"
 
           cat > "$OUT/LAUNCH.txt" << 'README'
